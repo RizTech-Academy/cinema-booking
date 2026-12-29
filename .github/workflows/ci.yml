@@ -16,3 +16,12 @@ jobs:
       # the Redis holds / cache / rate-limiter.
       - name: Verify against real PostgreSQL + Redis
         run: ./scripts/verify.sh
+      # The databases from verify.sh are still running.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check the Python layer and time the cache
+        run: |
+          pip install -r app/requirements.txt
+          python app/check.py
+          python app/measure_cache.py

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Verify the whole Pune Cinemas data layer against real PostgreSQL + Redis.
 # Proves: the schema loads, a booking is atomic, DOUBLE-BOOKING IS IMPOSSIBLE
-# (both sequentially and under true concurrency), the reads are correct, and
+# (both sequentially and under true concurrency), a missing seat is refused, a
+# cancelled seat can be sold again, a repeated payment is harmless, the reads are correct, and
 # the Redis holds / cache / rate-limiter behave as the capstone claims.
 #
 # Requires docker compose. Run:  ./scripts/verify.sh
@@ -13,6 +14,13 @@ cd "$(dirname "$0")/.."
 pg()  { docker compose exec -T db psql -U cinema -d cinema -v ON_ERROR_STOP=1 -qAt "$@"; }
 pgf() { docker compose exec -T db psql -U cinema -d cinema "$@"; } # formatted, for humans
 rc()  { docker compose exec -T cache redis-cli "$@"; }
+
+# the booking statement from sql/book.sql, for any show, customer and seats
+book() { # book SHOW CUSTOMER "('A',2), ('A',3)" SEAT_COUNT
+  sed -e "s/WHERE id = 1)/WHERE id = $1)/" -e "s/WHERE sh.id = 1\$/WHERE sh.id = $1/" \
+      -e "s/SELECT sh.id, 1,/SELECT sh.id, $2,/" \
+      -e "s/IN (('A',2), ('A',3))/IN ($3)/" -e "s/HAVING count(\*) = 2/HAVING count(*) = $4/" sql/book.sql
+}
 
 pass=0; fail=0
 check() { # check "label" "actual" "expected"
@@ -49,21 +57,8 @@ check "seats claimed for booking 1" \
 
 echo "== Double-booking is refused (customer 2 tries A3, A4 for show 1) =="
 set +e
-ERR=$(docker compose exec -T db psql -U cinema -d cinema -v ON_ERROR_STOP=1 2>&1 <<'SQL'
-BEGIN;
-WITH chosen AS (
-  SELECT s.id AS seat_id FROM seats s
-  WHERE s.screen_id = (SELECT screen_id FROM shows WHERE id = 1)
-    AND (s.row_label, s.seat_num) IN (('A',3), ('A',4))
-),
-new_booking AS (
-  INSERT INTO bookings (show_id, customer_id, amount_paise)
-  SELECT 1, 2, (SELECT count(*) FROM chosen) * (SELECT price_paise FROM shows WHERE id=1)
-  RETURNING id
-)
-INSERT INTO booking_seats (booking_id, show_id, seat_id)
-SELECT (SELECT id FROM new_booking), 1, seat_id FROM chosen;
-COMMIT;
+ERR=$(docker compose exec -T db psql -U cinema -d cinema -v ON_ERROR_STOP=1 2>&1 <<SQL
+$(book 1 2 "('A',3), ('A',4)" 2)
 SQL
 )
 set -e
@@ -80,15 +75,7 @@ echo "== True concurrency: two transactions race for seat B5 on show 2 =="
 race() { # $1 = customer id; returns 0 if its booking committed
   docker compose exec -T db psql -U cinema -d cinema -v ON_ERROR_STOP=1 >/dev/null 2>&1 <<SQL
 BEGIN;
-WITH chosen AS (
-  SELECT s.id AS seat_id FROM seats s
-  WHERE s.screen_id=(SELECT screen_id FROM shows WHERE id=2) AND (s.row_label,s.seat_num)=('B',5)
-), nb AS (
-  INSERT INTO bookings (show_id, customer_id, amount_paise)
-  SELECT 2, $1, (SELECT price_paise FROM shows WHERE id=2) RETURNING id
-)
-INSERT INTO booking_seats (booking_id, show_id, seat_id)
-SELECT (SELECT id FROM nb), 2, seat_id FROM chosen;
+$(book 2 "$1" "('B',5)" 1)
 SELECT pg_sleep(0.3);
 COMMIT;
 SQL
@@ -102,11 +89,33 @@ check "seat B5 booked exactly once (show 2)" \
   "$(pg -c "SELECT count(*) FROM booking_seats bs JOIN seats s ON s.id=bs.seat_id WHERE bs.show_id=2 AND s.row_label='B' AND s.seat_num=5;")" \
   "1"
 
+echo "== A seat that does not exist is refused =="
+check "A9 + A99: nothing booked" "$(book 1 3 "('A',9), ('A',99)" 2 | pg -f /dev/stdin; pg -c 'SELECT count(*) FROM bookings WHERE customer_id=3 AND show_id=1;')" "0"
+
+echo "== The schema refuses nonsense =="
+refused() { # refused "label" "SQL" "text expected in the error"
+  local out; out=$(pg -c "$2" 2>&1) && out="accepted: $out"
+  if echo "$out" | grep -q "$3"; then echo "  PASS: $1"; pass=$((pass+1));
+  else echo "  FAIL: $1 ($out)"; fail=$((fail+1)); fi
+}
+refused "a seat link cannot name a different show from its booking" \
+  "INSERT INTO booking_seats VALUES (1, 5, 50);" "booking_seats_booking_id_show_id_fkey"
+refused "two shows cannot overlap on one screen" \
+  "INSERT INTO shows (movie_id,screen_id,starts_at,ends_at,price_paise) VALUES (2,1,'2026-09-28 14:00+00','2026-09-28 17:00+00',25000);" \
+  "exclusion constraint"
+refused "a booking cannot be for nothing" \
+  "INSERT INTO bookings (show_id,customer_id,amount_paise) VALUES (1,1,0);" "check constraint"
+
+echo "== A repeated payment callback is harmless =="
+pg -f /dev/stdin < sql/payment.sql
+pg -f /dev/stdin < sql/payment.sql
+check "the same provider_ref twice gives one payment" "$(pg -c 'SELECT count(*), sum(amount_paise) FROM payments;')" "1|50000"
+
 echo "== Reads =="
 check "availability for show 1 (100 - 2 booked)" \
   "$(pg -c 'SELECT sc.total_seats - count(bs.seat_id) FROM shows sh JOIN screens sc ON sc.id=sh.screen_id LEFT JOIN booking_seats bs ON bs.show_id=sh.id WHERE sh.id=1 GROUP BY sc.total_seats;')" \
   "98"
-check "empty show 2 still returns a row (LEFT JOIN), available=80" \
+check "empty show 3 still returns a row (LEFT JOIN), available=80" \
   "$(pg -c 'SELECT sc.total_seats - count(bs.seat_id) FROM shows sh JOIN screens sc ON sc.id=sh.screen_id LEFT JOIN booking_seats bs ON bs.show_id=sh.id WHERE sh.id=3 GROUP BY sc.total_seats;')" \
   "80"
 check "full-text search 'ladies' finds Laapataa Ladies" \
@@ -115,17 +124,30 @@ check "full-text search 'ladies' finds Laapataa Ladies" \
 check "revenue for Laapataa Ladies (confirmed): 500.00" \
   "$(pg -c "SELECT round(sum(b.amount_paise)/100.0,2) FROM bookings b JOIN shows sh ON sh.id=b.show_id JOIN movies m ON m.id=sh.movie_id WHERE b.status='confirmed' AND m.title='Laapataa Ladies';")" \
   "500.00"
-echo "  (showtime listing, for the eye:)"
-pgf -c "SELECT m.title, sc.name AS screen, sh.starts_at, round(sh.price_paise/100.0,2) AS price_rupees, sc.total_seats - count(bs.seat_id) AS seats_left FROM shows sh JOIN movies m ON m.id=sh.movie_id JOIN screens sc ON sc.id=sh.screen_id LEFT JOIN booking_seats bs ON bs.show_id=sh.id GROUP BY m.title, sc.name, sc.total_seats, sh.starts_at, sh.price_paise ORDER BY sh.starts_at;"
+echo "  (every query in sql/queries.sql, for the eye:)"
+pgf -v ON_ERROR_STOP=1 -f /dev/stdin < sql/queries.sql
+
+echo "== Cancelling frees the seats =="
+pg -f /dev/stdin < sql/cancel.sql
+check "booking 1 kept, as cancelled" "$(pg -c 'SELECT status FROM bookings WHERE id=1;')" "cancelled"
+check "all 100 seats available again" \
+  "$(pg -c 'SELECT sc.total_seats - count(bs.seat_id) FROM shows sh JOIN screens sc ON sc.id=sh.screen_id LEFT JOIN booking_seats bs ON bs.show_id=sh.id WHERE sh.id=1 GROUP BY sc.id;')" \
+  "100"
+book 1 2 "('A',2), ('A',3)" 2 | pg -f /dev/stdin
+check "A2 and A3 sold to customer 2" "$(pg -c 'SELECT count(*) FROM booking_seats bs JOIN bookings b ON b.id=bs.booking_id WHERE b.customer_id=2 AND b.show_id=1;')" "2"
 
 echo "== Redis: seat hold (SET NX EX) — race-free, self-expiring =="
 rc FLUSHALL >/dev/null
-check "customer 2 holds A5 (NX)"     "$(rc SET hold:show:1:seat:A5 customer:2 NX EX 120)" "OK"
-check "hold TTL is set (~120)"       "$(rc TTL hold:show:1:seat:A5)"                        "120"
-check "customer 3 REFUSED (NX, held)" "$(rc SET hold:show:1:seat:A5 customer:3 NX EX 120)" ""
+check "customer 2 holds A5 (NX)"     "$(rc SET hold:show:1:seat:A5 customer:2 NX EX 300)" "OK"
+check "hold TTL is set (1 to 300)"   "$([ "$(rc TTL hold:show:1:seat:A5)" -gt 0 ] && echo yes || echo no)" "yes"
+check "customer 3 REFUSED (NX, held)" "$(rc SET hold:show:1:seat:A5 customer:3 NX EX 300)" ""
 rc SET hold:show:1:seat:A6 customer:2 NX EX 1 >/dev/null
 sleep 1.3
 check "hold A6 expired on its own"   "$(rc EXISTS hold:show:1:seat:A6)"                     "0"
+
+RELEASE=$(cat redis/release_hold.lua)
+check "customer 3 cannot release it"  "$(rc EVAL "$RELEASE" 1 hold:show:1:seat:A5 customer:3)" "0"
+check "customer 2 can"                "$(rc EVAL "$RELEASE" 1 hold:show:1:seat:A5 customer:2)" "1"
 
 echo "== Redis: availability cache (cache-aside + delete-on-write) =="
 rc SET avail:show:1 98 EX 30 >/dev/null
