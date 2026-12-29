@@ -22,12 +22,12 @@ INSERT INTO movies (title, language, duration_min, released_on) VALUES
   ('Ponniyin Selvan',   'Tamil',   167, '2022-09-30'),
   ('3 Idiots',          'Hindi',   170, '2009-12-25');
 
-INSERT INTO shows (movie_id, screen_id, starts_at, price_paise) VALUES
-  (1, 1, '2026-09-28 12:30:00+00', 25000),  -- Laapataa Ladies, Screen 1, matinee ₹250
-  (2, 3, '2026-09-28 15:30:00+00', 40000),  -- Kantara, IMAX ₹400
-  (3, 2, '2026-09-29 09:30:00+00', 20000),  -- The Kashmir Files, Screen 2 ₹200
-  (4, 3, '2026-09-29 13:00:00+00', 40000),  -- Ponniyin Selvan, IMAX ₹400
-  (1, 1, '2026-09-29 15:30:00+00', 30000);  -- Laapataa Ladies, Screen 1, evening ₹300
+INSERT INTO shows (movie_id, screen_id, starts_at, ends_at, price_paise) VALUES
+  (1, 1, '2026-09-28 12:30:00+00', '2026-09-28 15:00:00+00', 25000),  -- Laapataa Ladies, Screen 1, matinee ₹250
+  (2, 3, '2026-09-28 15:30:00+00', '2026-09-28 18:30:00+00', 40000),  -- Kantara, IMAX ₹400
+  (3, 2, '2026-09-29 09:30:00+00', '2026-09-29 12:45:00+00', 20000),  -- The Kashmir Files, Screen 2 ₹200
+  (4, 3, '2026-09-29 13:00:00+00', '2026-09-29 16:15:00+00', 40000),  -- Ponniyin Selvan, IMAX ₹400
+  (1, 1, '2026-09-29 15:30:00+00', '2026-09-29 18:00:00+00', 30000);  -- Laapataa Ladies, Screen 1, evening ₹300
 
 INSERT INTO customers (name, email, phone) VALUES
   ('Asha Kulkarni',  'asha@example.in',  '9876500001'),

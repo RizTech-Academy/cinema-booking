@@ -24,7 +24,8 @@ ORDER BY s.row_label, s.seat_num
 LIMIT 5;
 
 -- 3. The showtime listing (home page) — one query with joins + aggregate,
---    avoiding the N+1. total_seats must be in the GROUP BY.
+--    avoiding the N+1. Grouped by ids, never by names: two screens can show
+--    the same film at the same time.
 SELECT m.title, sc.name AS screen, sh.starts_at,
        round(sh.price_paise / 100.0, 2) AS price_rupees,
        sc.total_seats - count(bs.seat_id) AS seats_left
@@ -32,24 +33,24 @@ FROM shows sh
 JOIN movies m   ON m.id = sh.movie_id
 JOIN screens sc ON sc.id = sh.screen_id
 LEFT JOIN booking_seats bs ON bs.show_id = sh.id
-GROUP BY m.title, sc.name, sc.total_seats, sh.starts_at, sh.price_paise
-ORDER BY sh.starts_at;
+GROUP BY sh.id, m.id, sc.id
+ORDER BY sh.starts_at, sh.id;
 
 -- 4. Movie search — full-text (stems and ranks; scales with the GIN index),
 --    not LIKE.
 SELECT title FROM movies
 WHERE to_tsvector('english', title) @@ plainto_tsquery('english', 'ladies');
 
--- 5. Revenue per movie — confirmed bookings only, count(DISTINCT) so the seat
---    fan-out does not inflate the booking count.
+-- 5. Revenue per movie — confirmed bookings only. booking_seats is deliberately not
+--    joined: it would repeat each booking once per seat and inflate the sum.
 SELECT m.title,
-       count(DISTINCT b.id) AS bookings,
+       count(*) AS bookings,
        round(sum(b.amount_paise) / 100.0, 2) AS revenue_rupees
 FROM bookings b
 JOIN shows sh ON sh.id = b.show_id
 JOIN movies m ON m.id = sh.movie_id
 WHERE b.status = 'confirmed'
-GROUP BY m.title
+GROUP BY m.id
 ORDER BY revenue_rupees DESC;
 
 -- 6. Occupancy per show — LEFT JOIN so empty shows report 0%, and 100.0 * to
@@ -62,5 +63,5 @@ FROM shows sh
 JOIN movies m   ON m.id = sh.movie_id
 JOIN screens sc ON sc.id = sh.screen_id
 LEFT JOIN booking_seats bs ON bs.show_id = sh.id
-GROUP BY m.title, sh.starts_at, sc.total_seats
-ORDER BY percent_full DESC;
+GROUP BY sh.id, m.id, sc.id
+ORDER BY percent_full DESC, sh.starts_at;
